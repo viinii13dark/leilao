@@ -873,3 +873,680 @@ const servidor = http.createServer((req, res) => {
 servidor.listen(PORTA, () => console.log(`Arremate no ar: http://localhost:${servidor.address().port}`));
 
 { "name": "arremate", "version": "1.0.0", "private": true, "scripts": { "start": "node server.js" }, "engines": { "node": ">=18" } }
+javascript
+// Arremate: servidor do leilão multiplayer. Sem dependências: node server.js
+const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto');
+
+const fotos = (() => {
+  const API_ANILIST = process.env.ANILIST_URL || 'https://anilist.co';
+  const INTERVALO = Number(process.env.ANILIST_INTERVALO_MS ?? 2200);
+  const ANIMES = {
+    'Dragon Ball': 'Dragon Ball Z',
+    'Naruto': 'Naruto Shippuden',
+    'One Piece': 'One Piece',
+    'Jujutsu Kaisen': 'Jujutsu Kaisen',
+    'Demon Slayer': 'Kimetsu no Yaiba',
+    'Bleach': 'Bleach',
+    'Attack on Titan': 'Shingeki no Kyojin',
+    'Solo Leveling': 'Solo Leveling',
+    'Hunter x Hunter': 'Hunter x Hunter (2011)',
+    'Date A Live': 'Date A Live'
+  };
+  const OUTROS = {
+    'Freeza': 'Frieza',
+    'Majin Boo': 'Buu',
+    'Mestre Kame': 'Muten Roshi',
+    'Krillin': 'Kuririn',
+    'Sung Jinwoo': 'Jinwoo',
+    'Harry': 'Harry Potter',
+    'Yoriichi': 'Yoriichi Tsugikuni',
+    'Toji': 'Toji Fushiguro',
+    'Gon': 'Gon Freecss',
+    'Killua': 'Killua Zoldyck',
+    'Kurapika': 'Kurapika',
+    'Hisoka': 'Hisoka Morow',
+    'Meruem': 'Meruem',
+    'Netero': 'Isaac Netero',
+    'Chrollo': 'Chrollo Lucilfer',
+    'Neferpitou': 'Neferpitou',
+    'Kurumi': 'Kurumi Tokisaki',
+    'Tohka': 'Tohka Yatogami',
+    'Origami': 'Origami Tobiichi',
+    'Kotori': 'Kotori Itsuka',
+    'Yoshino': 'Yoshino Himekawa',
+    'Miku': 'Miku Izayoi',
+    'Natsumi': 'Natsumi Kyouno',
+    'Mukuro': 'Mukuro Hoshimiya',
+    'Nia': 'Nia Honjou',
+    'Shido': 'Shido Itsuka'
+  };
+  const WIKI_TERMOS = {
+    'Uno com escada': 'Fiat Uno',
+    'Gol quadrado': 'Volkswagen Gol',
+    'Fusca': 'Volkswagen Beetle',
+    'Opala': 'Chevrolet Opala',
+    'Chevette': 'Chevrolet Chevette',
+    'Civic': 'Honda Civic',
+    'Supra': 'Toyota Supra',
+    'Mustang': 'Ford Mustang',
+    'BMW M3 GTR': 'BMW M3',
+    'Cachorro caramelo': 'Vira-lata',
+    'Homem de Ferro': 'Iron Man',
+    'Homem-Aranha': 'Spider-Man',
+    'Capitão América': 'Captain America',
+    'Doutor Estranho': 'Doctor Strange',
+    'Viúva Negra': 'Black Widow (Natasha Romanova)',
+    'Gavião Arqueiro': 'Hawkeye (Clint Barton)',
+    'Mulher-Maravilha': 'Wonder Woman',
+    'Coringa': 'Joker (character)',
+    'Lanterna Verde': 'Green Lantern',
+    'Arlequina': 'Harley Quinn'
+  };
+
+  const norm = t => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/-/g, '').replace(/ou|oo/g, 'o').replace(/uu/g, 'u').replace(/[^a-z0-9 ]/g, ' ').trim();
+
+  function confere(procurado, p) {
+    const alvo = norm(procurado).split(/ +/);
+    return [p.name.full, ...(p.name.alternative || [])].some(n => {
+      const t = norm(n || '').split(/ +/);
+      return alvo.every(a => t.includes(a));
+    });
+  }
+
+  const elencos = {}, avulsos = new Map(), cacheWiki = new Map();
+  let fila = Promise.resolve();
+
+  function pedir(query, variables) {
+    const r = fila.then(async () => {
+      const res = await fetch(API_ANILIST, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ query, variables }),
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!res.ok && res.status !== 404) throw new Error('AniList respondeu ' + res.status);
+      return (await res.json()).data;
+    });
+    fila = r.catch(() => {}).then(() => new Promise(ok => setTimeout(ok, INTERVALO)));
+    return r;
+  }
+
+  function elenco(anime) {
+    return elencos[anime] ||= (async () => {
+      const lista = [];
+      for (let p = 1; p <= 3; p++) {
+        const d = await pedir('query($s:String,$p:Int){Media(search:$s,type:ANIME){characters(sort:FAVOURITES_DESC,page:$p,perPage:25){nodes{name{full alternative}image{large}}}}}', { s: ANIMES[anime], p });
+        lista.push(...(d?.Media?.characters?.nodes || []));
+      }
+      return lista;
+    })().catch(e => { delete elencos[anime]; throw e; });
+  }
+
+  const ok = url => /^https:\/\//.test(url || '') && !url.endsWith('default.jpg') ? url : null;
+
+  async function buscarAniList(nome, anime) {
+    const procurado = OUTROS[nome] || nome;
+    const achado = (await elenco(anime)).find(p => confere(procurado, p));
+    if (achado) return ok(achado.image?.large);
+    const chave = anime + '/' + nome;
+    if (!avulsos.has(chave)) {
+      const d = await pedir('query($s:String){Character(search:$s){name{full alternative}image{large}media(perPage:15){nodes{title{romaji english}}}}}', { s: procurado });
+      const c = d?.Character, t = norm(ANIMES[anime]).split(' ')[0];
+      const mesmo = c && c.media.nodes.some(m => norm(`${m.title.romaji} ${m.title.english}`).includes(t));
+      avulsos.set(chave, mesmo && confere(procurado, c) ? ok(c.image?.large) : null);
+    }
+    return avulsos.get(chave);
+  }
+
+  async function consultarWiki(termo, lang) {
+    const url = `https://${lang}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(termo)}&gsrlimit=1&prop=pageimages&piprop=thumbnail&pithumbsize=600&format=json&origin=*`;
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'ArremateGame/1.0 (https://github.com)' },
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const pages = data?.query?.pages;
+    if (!pages) return null;
+    const page = Object.values(pages)[0];
+    return ok(page?.thumbnail?.source);
+  }
+
+  async function buscarWikipedia(nome, categoria) {
+    const chave = `${categoria}/${nome}`;
+    if (cacheWiki.has(chave)) return cacheWiki.get(chave);
+    const termo = WIKI_TERMOS[nome] || nome;
+    let img = await consultarWiki(termo, 'pt');
+    if (!img) img = await consultarWiki(termo, 'en');
+    cacheWiki.set(chave, img || null);
+    return img || null;
+  }
+
+  const arquivo = nome => norm(nome).replace(/ +/g, '-');
+  function local(nome) {
+    for (const ext of ['jpg', 'jpeg', 'png', 'webp'])
+      if (fs.existsSync(path.join(__dirname, 'public', 'fotos', `${arquivo(nome)}.${ext}`))) return `/fotos/${arquivo(nome)}.${ext}`;
+    return null;
+  }
+
+  async function completar(itens, avisar) {
+    for (const i of itens) {
+      const anime = i.anime || i.categoria;
+      try {
+        let url = local(i.nome) || i.imagem || null;
+        if (!url) {
+          if (ANIMES[anime]) {
+            url = await buscarAniList(i.personagem || i.nome, anime);
+          } else {
+            url = await buscarWikipedia(i.nome, i.categoria);
+          }
+        }
+        if (url) { i.imagem = url; avisar(); }
+      } catch (e) {
+        console.error('Foto indisponível para', i.nome, '-', e.message);
+      }
+    }
+  }
+  return { completar, confere };
+})();
+
+const CATALOGO = {
+  "animes.json": {
+    "categoria": "Animes",
+    "icone": "🍥",
+    "temas": {
+      "Poderes de anime": [
+        { "nome": "Rasengan", "raridade": "epico", "descricao": "Poder de Naruto (Naruto)", "personagem": "Naruto", "anime": "Naruto", "icone": "⚡" },
+        { "nome": "Chidori", "raridade": "epico", "descricao": "Poder de Kakashi e Sasuke (Naruto)", "personagem": "Kakashi", "anime": "Naruto", "icone": "⚡" },
+        { "nome": "Sharingan", "raridade": "lendario", "descricao": "Poder de Sasuke (Naruto)", "personagem": "Sasuke", "anime": "Naruto", "icone": "⚡" },
+        { "nome": "Susanoo", "raridade": "mitico", "descricao": "Poder de Itachi (Naruto)", "personagem": "Itachi", "anime": "Naruto", "icone": "⚡" },
+        { "nome": "Modo Bárion", "raridade": "mitico", "descricao": "Poder supremo de Naruto (Naruto)", "personagem": "Naruto", "anime": "Naruto", "icone": "⚡" },
+        { "nome": "Areia protetora", "raridade": "raro", "descricao": "Poder de Gaara (Naruto)", "personagem": "Gaara", "anime": "Naruto", "icone": "⚡" },
+        { "nome": "Oito Portões Internos", "raridade": "lendario", "descricao": "Poder de Rock Lee (Naruto)", "personagem": "Rock Lee", "anime": "Naruto", "icone": "⚡" },
+        { "nome": "Kamehameha", "raridade": "lendario", "descricao": "Poder de Goku (Dragon Ball)", "personagem": "Goku", "anime": "Dragon Ball", "icone": "⚡" },
+        { "nome": "Instinto Superior", "raridade": "mitico", "descricao": "Poder de Goku (Dragon Ball)", "personagem": "Goku", "anime": "Dragon Ball", "icone": "⚡" },
+        { "nome": "Final Flash", "raridade": "epico", "descricao": "Poder de Vegeta (Dragon Ball)", "personagem": "Vegeta", "anime": "Dragon Ball", "icone": "⚡" },
+        { "nome": "Genki Dama", "raridade": "mitico", "descricao": "Energia de todos os seres (Dragon Ball)", "personagem": "Goku", "anime": "Dragon Ball", "icone": "⚡" },
+        { "nome": "Makankosappo", "raridade": "raro", "descricao": "Poder de Piccolo (Dragon Ball)", "personagem": "Piccolo", "anime": "Dragon Ball", "icone": "⚡" },
+        { "nome": "Gear 5", "raridade": "mitico", "descricao": "Poder de Luffy (One Piece)", "personagem": "Luffy", "anime": "One Piece", "icone": "⚡" },
+        { "nome": "Gear 4 Snakeman", "raridade": "lendario", "descricao": "Transformação veloz de Luffy (One Piece)", "personagem": "Luffy", "anime": "One Piece", "icone": "⚡" },
+        { "nome": "Estilo de três espadas", "raridade": "epico", "descricao": "Poder de Zoro (One Piece)", "personagem": "Zoro", "anime": "One Piece", "icone": "⚡" },
+        { "nome": "Mera Mera no Mi", "raridade": "lendario", "descricao": "Poder de Ace (One Piece)", "personagem": "Ace", "anime": "One Piece", "icone": "⚡" },
+        { "nome": "Ope Ope no Mi", "raridade": "lendario", "descricao": "Poder de Law (One Piece)", "personagem": "Law", "anime": "One Piece", "icone": "⚡" },
+        { "nome": "Haki do Rei", "raridade": "mitico", "descricao": "Vontade avassaladora de Shanks (One Piece)", "personagem": "Shanks", "anime": "One Piece", "icone": "⚡" },
+        { "nome": "Ilimitado", "raridade": "mitico", "descricao": "Poder de Gojo (Jujutsu Kaisen)", "personagem": "Gojo", "anime": "Jujutsu Kaisen", "icone": "⚡" },
+Use o código com cuidado.
+{ "nome": "Vazio Roxo", "raridade": "mitico", "descricao": "Técnica imaginária de Gojo (Jujutsu Kaisen)", "personagem": "Gojo", "anime": "Jujutsu Kaisen", "icone": "⚡" },
+{ "nome": "Santuário Malevolente", "raridade": "mitico", "descricao": "Poder de Sukuna (Jujutsu Kaisen)", "personagem": "Sukuna", "anime": "Jujutsu Kaisen", "icone": "⚡" },
+{ "nome": "Dez Sombras", "raridade": "epico", "descricao": "Poder de Megumi (Jujutsu Kaisen)", "personagem": "Megumi", "anime": "Jujutsu Kaisen", "icone": "⚡" },
+{ "nome": "Fulgor Negro", "raridade": "epico", "descricao": "Golpe espacial de Yuji (Jujutsu Kaisen)", "personagem": "Yuji", "anime": "Jujutsu Kaisen", "icone": "⚡" },
+{ "nome": "Respiração das Chamas", "raridade": "epico", "descricao": "Poder de Rengoku (Demon Slayer)", "personagem": "Rengoku", "anime": "Demon Slayer", "icone": "⚡" },
+{ "nome": "Respiração da Água", "raridade": "raro", "descricao": "Poder de Giyu (Demon Slayer)", "personagem": "Giyu", "anime": "Demon Slayer", "icone": "⚡" },
+{ "nome": "Respiração do Trovão", "raridade": "raro", "descricao": "Poder de Zenitsu (Demon Slayer)", "personagem": "Zenitsu", "anime": "Demon Slayer", "icone": "⚡" },
+{ "nome": "Dança do Deus do Fogo", "raridade": "lendario", "descricao": "Poder de Tanjiro (Demon Slayer)", "personagem": "Tanjiro", "anime": "Demon Slayer", "icone": "⚡" },
+{ "nome": "Bankai Tensa Zangetsu", "raridade": "lendario", "descricao": "Poder de Ichigo (Bleach)", "personagem": "Ichigo", "anime": "Bleach", "icone": "⚡" },
+{ "nome": "Bankai Senbonzakura", "raridade": "lendario", "descricao": "Pétalas cortantes de Byakuya (Bleach)", "personagem": "Byakuya", "anime": "Bleach", "icone": "⚡" },
+{ "nome": "Kyoka Suigetsu", "raridade": "mitico", "descricao": "Poder de Aizen (Bleach)", "personagem": "Aizen", "anime": "Bleach", "icone": "⚡" },
+{ "nome": "Titã de Ataque", "raridade": "lendario", "descricao": "Poder de Eren (Attack on Titan)", "personagem": "Eren", "anime": "Attack on Titan", "icone": "⚡" },
+{ "nome": "Titã Colossal", "raridade": "lendario", "descricao": "Poder de Armin (Attack on Titan)", "personagem": "Armin", "anime": "Attack on Titan", "icone": "⚡" },
+{ "nome": "Equipamento de manobra", "raridade": "incomum", "descricao": "Poder de Levi (Attack on Titan)", "personagem": "Levi", "anime": "Attack on Titan", "icone": "⚡" },
+{ "nome": "Exército das Sombras", "raridade": "mitico", "descricao": "Poder de Sung Jinwoo (Solo Leveling)", "personagem": "Sung Jinwoo", "anime": "Solo Leveling", "icone": "⚡" },
+{ "nome": "Autoridade do Governante", "raridade": "lendario", "descricao": "Telecinese de Sung Jinwoo (Solo Leveling)", "personagem": "Sung Jinwoo", "anime": "Solo Leveling", "icone": "⚡" },
+{ "nome": "Percepção de mana", "raridade": "comum", "descricao": "Poder de Cha Hae-In (Solo Leveling)", "personagem": "Cha Hae-In", "anime": "Solo Leveling", "icone": "⚡" },
+{ "nome": "Jajanken", "raridade": "lendario", "descricao": "Golpe de Nen de Gon (Hunter x Hunter)", "personagem": "Gon", "anime": "Hunter x Hunter", "icone": "⚡" },
+{ "nome": "Godspeed", "raridade": "mitico", "descricao": "Velocidade elétrica de Killua (Hunter x Hunter)", "personagem": "Killua", "anime": "Hunter x Hunter", "icone": "⚡" },
+{ "nome": "Bungee Gum", "raridade": "epico", "descricao": "Propriedades de borracha e chiclete (Hunter x Hunter)", "personagem": "Hisoka", "anime": "Hunter x Hunter", "icone": "⚡" },
+{ "nome": "Correntes do Julgamento", "raridade": "lendario", "descricao": "Nen implacável de Kurapika (Hunter x Hunter)", "personagem": "Kurapika", "anime": "Hunter x Hunter", "icone": "⚡" },
+{ "nome": "Hyakushiki Kannon", "raridade": "mitico", "descricao": "Estátua dourada de Netero (Hunter x Hunter)", "personagem": "Netero", "anime": "Hunter x Hunter", "icone": "⚡" },
+{ "nome": "Skill Hunter", "raridade": "lendario", "descricao": "Livro que rouba habilidades (Hunter x Hunter)", "personagem": "Chrollo", "anime": "Hunter x Hunter", "icone": "⚡" },
+{ "nome": "Zafkiel", "raridade": "mitico", "descricao": "Anjo controlador do tempo de Kurumi (Date A Live)", "personagem": "Kurumi", "anime": "Date A Live", "icone": "⚡" },
+{ "nome": "Sandalphon", "raridade": "lendario", "descricao": "Trono e espada de Tohka (Date A Live)", "personagem": "Tohka", "anime": "Date A Live", "icone": "⚡" },
+{ "nome": "Metatron", "raridade": "lendario", "descricao": "Coroa de luz de Origami (Date A Live)", "personagem": "Origami", "anime": "Date A Live", "icone": "⚡" },
+{ "nome": "Camael", "raridade": "epico", "descricao": "Machado de chamas de Kotori (Date A Live)", "personagem": "Kotori", "anime": "Date A Live", "icone": "⚡" },
+{ "nome": "Zadkiel", "raridade": "raro", "descricao": "Marionete de gelo de Yoshino (Date A Live)", "personagem": "Yoshino", "anime": "Date A Live", "icone": "⚡" },
+{ "nome": "Michael", "raridade": "mitico", "descricao": "Chave que sela poderes de Mukuro (Date A Live)", "personagem": "Mukuro", "anime": "Date A Live", "icone": "⚡" }
+],
+"Dragon Ball": [
+{ "nome": "Goku", "raridade": "mitico", "descricao": "Saiyajin que vive para se superar" },
+{ "nome": "Vegeta", "raridade": "lendario", "descricao": "Príncipe orgulhoso dos saiyajins" },
+{ "nome": "Gohan", "raridade": "lendario", "descricao": "Potencial escondido imenso" },
+{ "nome": "Broly", "raridade": "mitico", "descricao": "O lendário Super Saiyajin" },
+{ "nome": "Freeza", "raridade": "lendario", "descricao": "Tirano do espaço" },
+{ "nome": "Cell", "raridade": "lendario", "descricao": "O bio-androide perfeito" },
+{ "nome": "Piccolo", "raridade": "epico", "descricao": "Mestre estrategista" },
+{ "nome": "Trunks", "raridade": "epico", "descricao": "Guerreiro que veio do futuro" },
+{ "nome": "Majin Boo", "raridade": "epico", "descricao": "Caótico e quase indestrutível" },
+{ "nome": "Android 18", "raridade": "epico", "descricao": "Energia infinita e força letal" },
+{ "nome": "Krillin", "raridade": "incomum", "descricao": "Amigo leal e corajoso" },
+{ "nome": "Bulma", "raridade": "raro", "descricao": "Gênio das invenções" },
+{ "nome": "Mestre Kame", "raridade": "incomum", "descricao": "O velho mestre das artes marciais" },
+{ "nome": "Yamcha", "raridade": "comum", "descricao": "Sempre tenta, nem sempre consegue" },
+{ "nome": "Chi-Chi", "raridade": "comum", "descricao": "Ninguém discute com ela" }
+],
+"Naruto": [
+{ "nome": "Naruto", "raridade": "mitico", "descricao": "Ninja que nunca desiste" },
+{ "nome": "Sasuke", "raridade": "lendario", "descricao": "Último herdeiro marcado pela vingança" },
+{ "nome": "Itachi", "raridade": "mitico", "descricao": "Lenda cheia de segredos" },
+{ "nome": "Madara", "raridade": "mitico", "descricao": "Uma guerra em forma de ninja" },
+{ "nome": "Minato", "raridade": "lendario", "descricao": "O Relâmpago Amarelo de Konoha" },
+{ "nome": "Obito", "raridade": "lendario", "descricao": "O ninja mascarado" },
+{ "nome": "Kakashi", "raridade": "lendario", "descricao": "O ninja que copia tudo" },
+{ "nome": "Pain", "raridade": "lendario", "descricao": "Líder da Akatsuki" },
+{ "nome": "Jiraiya", "raridade": "epico", "descricao": "Sábio viajante" },
+{ "nome": "Gaara", "raridade": "epico", "descricao": "Controla a areia" },
+{ "nome": "Tsunade", "raridade": "epico", "descricao": "Quinta Hokage de força colossal" },
+{ "nome": "Hinata", "raridade": "raro", "descricao": "Gentil e determinada" },
+{ "nome": "Sakura", "raridade": "raro", "descricao": "Força e medicina" },
+{ "nome": "Rock Lee", "raridade": "raro", "descricao": "Puro esforço" },
+{ "nome": "Shikamaru", "raridade": "incomum", "descricao": "Preguiçoso e brilhante" },
+{ "nome": "Konohamaru", "raridade": "comum", "descricao": "Aprendiz barulhento" }
+],
+"One Piece": [
+{ "nome": "Luffy", "raridade": "mitico", "descricao": "Capitão que estica" },
+{ "nome": "Zoro", "raridade": "lendario", "descricao": "Espadachim sem senso de direção" },
+{ "nome": "Shanks", "raridade": "mitico", "descricao": "Imperador de cabelo vermelho" },
+{ "nome": "Barba Branca", "raridade": "mitico", "descricao": "O homem mais forte do mundo" },
+{ "nome": "Kaido", "raridade": "mitico", "descricao": "A criatura mais forte" },
+{ "nome": "Sanji", "raridade": "epico", "descricao": "Cozinheiro que luta com chutes" },
+{ "nome": "Boa Hancock", "raridade": "epico", "descricao": "Imperatriz Pirata" },
+{ "nome": "Nami", "raridade": "raro", "descricao": "Navegadora esperta" },
+{ "nome": "Robin", "raridade": "epico", "descricao": "Arqueóloga da tripulação" },
+{ "nome": "Ace", "raridade": "lendario", "descricao": "Punhos de fogo" },
+{ "nome": "Law", "raridade": "epico", "descricao": "Cirurgião dos mares" },
+{ "nome": "Chopper", "raridade": "incomum", "descricao": "Médico rena" },
+{ "nome": "Usopp", "raridade": "incomum", "descricao": "Atirador e contador de histórias" },
+{ "nome": "Franky", "raridade": "incomum", "descricao": "Carpinteiro ciborgue" },
+{ "nome": "Buggy", "raridade": "comum", "descricao": "Palhaço com muita sorte" }
+],
+"Jujutsu Kaisen": [
+{ "nome": "Gojo", "raridade": "mitico", "descricao": "O feiticeiro mais forte" },
+{ "nome": "Sukuna", "raridade": "mitico", "descricao": "Rei das maldições" },
+{ "nome": "Toji", "raridade": "lendario", "descricao": "O assassino de feiticeiros" },
+{ "nome": "Geto", "raridade": "lendario", "descricao": "Manipulador de maldições" },
+{ "nome": "Yuji", "raridade": "epico", "descricao": "Força física fora do comum" },
+{ "nome": "Megumi", "raridade": "epico", "descricao": "Invoca sombras" },
+{ "nome": "Nobara", "raridade": "raro", "descricao": "Martelo e pregos" },
+{ "nome": "Yuta", "raridade": "lendario", "descricao": "Talento de grau especial" },
+{ "nome": "Todo", "raridade": "epico", "descricao": "Parceiro intenso" },
+{ "nome": "Maki", "raridade": "epico", "descricao": "Mestra das armas" },
+{ "nome": "Nanami", "raridade": "raro", "descricao": "Profissional até o fim" },
+{ "nome": "Toge", "raridade": "incomum", "descricao": "Palavras que viram ordens" },
+{ "nome": "Panda", "raridade": "incomum", "descricao": "Não é um panda comum" },
+{ "nome": "Ijichi", "raridade": "comum", "descricao": "O motorista sobrecarregado" }
+],
+"Demon Slayer": [
+{ "nome": "Yoriichi", "raridade": "mitico", "descricao": "O espadachim lendário do Sol" },
+{ "nome": "Tanjiro", "raridade": "lendario", "descricao": "Caçador de coração gentil" },
+{ "nome": "Nezuko", "raridade": "lendario", "descricao": "Irmã que resiste ao próprio instinto" },
+{ "nome": "Zenitsu", "raridade": "raro", "descricao": "Valente quando dorme" },
+{ "nome": "Inosuke", "raridade": "raro", "descricao": "Cabeça de javali" },
+{ "nome": "Rengoku", "raridade": "mitico", "descricao": "Hashira das chamas" },
+{ "nome": "Giyu", "raridade": "epico", "descricao": "Hashira da água" },
+{ "nome": "Shinobu", "raridade": "epico", "descricao": "Hashira do inseto" },
+{ "nome": "Tengen", "raridade": "epico", "descricao": "Hashira do som" },
+{ "nome": "Muichiro", "raridade": "epico", "descricao": "Hashira da névoa" },
+{ "nome": "Muzan", "raridade": "mitico", "descricao": "Origem dos demônios" },
+{ "nome": "Kokushibo", "raridade": "lendario", "descricao": "Lua Superior Um" },
+{ "nome": "Akaza", "raridade": "lendario", "descricao": "Lutador demoníaco" },
+{ "nome": "Kanao", "raridade": "incomum", "descricao": "Discípula silenciosa" },
+{ "nome": "Murata", "raridade": "comum", "descricao": "Sobrevivente discreto" }
+],
+"Bleach": [
+{ "nome": "Ichigo", "raridade": "mitico", "descricao": "Ceifeiro substituto" },
+{ "nome": "Aizen", "raridade": "mitico", "descricao": "Planeja tudo antes de todos" },
+{ "nome": "Yamamoto", "raridade": "mitico", "descricao": "Comandante da Gotei 13" },
+{ "nome": "Ulquiorra", "raridade": "lendario", "descricao": "Quarto Espada" },
+{ "nome": "Grimmjow", "raridade": "epico", "descricao": "Sexto Espada feroz" },
+{ "nome": "Byakuya", "raridade": "epico", "descricao": "Nobre e preciso" },
+{ "nome": "Kenpachi", "raridade": "lendario", "descricao": "Vive pela batalha" },
+{ "nome": "Rukia", "raridade": "epico", "descricao": "Lâmina de gelo" },
+{ "nome": "Urahara", "raridade": "epico", "descricao": "Lojista misterioso" },
+{ "nome": "Yoruichi", "raridade": "epico", "descricao": "Veloz como um relâmpago" },
+{ "nome": "Toshiro", "raridade": "raro", "descricao": "Jovem capitão" },
+{ "nome": "Orihime", "raridade": "raro", "descricao": "Poder de restaurar" },
+{ "nome": "Renji", "raridade": "raro", "descricao": "Espada em segmentos" },
+{ "nome": "Chad", "raridade": "incomum", "descricao": "Punhos firmes" },
+{ "nome": "Kon", "raridade": "comum", "descricao": "Leão de pelúcia falante" }
+],
+"Attack on Titan": [
+{ "nome": "Levi", "raridade": "mitico", "descricao": "O soldado mais temido" },
+{ "nome": "Eren", "raridade": "mitico", "descricao": "Liberdade a qualquer preço" },
+{ "nome": "Mikasa", "raridade": "lendario", "descricao": "Protetora incansável" },
+{ "nome": "Zeke", "raridade": "lendario", "descricao": "Portador do Titã Bestial" },
+{ "nome": "Armin", "raridade": "epico", "descricao": "Mente tática" },
+{ "nome": "Erwin", "raridade": "lendario", "descricao": "Comandante que arrisca tudo" },
+{ "nome": "Hange", "raridade": "raro", "descricao": "Curiosidade sem limites" },
+{ "nome": "Reiner", "raridade": "epico", "descricao": "Guerreiro dividido" },
+{ "nome": "Annie", "raridade": "epico", "descricao": "Lutadora fria" },
+{ "nome": "Historia", "raridade": "raro", "descricao": "Herdeira da coroa" },
+{ "nome": "Jean", "raridade": "incomum", "descricao": "Líder em construção" },
+{ "nome": "Sasha", "raridade": "incomum", "descricao": "Nunca recusa comida" },
+{ "nome": "Connie", "raridade": "comum", "descricao": "Companheiro de tropa" }
+],
+"Solo Leveling": [
+{ "nome": "Sung Jinwoo", "raridade": "mitico", "descricao": "O caçador que sobe de nível" },
+{ "nome": "Ashborn", "raridade": "mitico", "descricao": "O Monarca das Sombras original" },
+{ "nome": "Bellion", "raridade": "lendario", "descricao": "Grão-Marechal das sombras" },
+{ "nome": "Beru", "raridade": "lendario", "descricao": "Sombra fiel e feroz" },
+{ "nome": "Igris", "raridade": "epico", "descricao": "Cavaleiro das sombras" },
+{ "nome": "Cha Hae-In", "raridade": "epico", "descricao": "Caçadora de elite" },
+{ "nome": "Thomas Andre", "raridade": "lendario", "descricao": "Potência internacional" },
+{ "nome": "Go Gunhee", "raridade": "raro", "descricao": "Presidente da associação" },
+{ "nome": "Choi Jong-In", "raridade": "raro", "descricao": "Mago de fogo" },
+{ "nome": "Baek Yoonho", "raridade": "raro", "descricao": "Líder com força bestial" },
+{ "nome": "Yoo Jinho", "raridade": "incomum", "descricao": "Parceiro leal" },
+{ "nome": "Tusk", "raridade": "epico", "descricao": "Xamã das sombras" },
+{ "nome": "Iron", "raridade": "incomum", "descricao": "Sombra barulhenta" },
+{ "nome": "Sung Jinah", "raridade": "comum", "descricao": "A irmã do caçador" }
+],
+"Hunter x Hunter": [
+{ "nome": "Meruem", "raridade": "mitico", "descricao": "O Rei das Formigas Quimera" },
+{ "nome": "Netero", "raridade": "mitico", "descricao": "Presidente da Associação Hunter" },
+{ "nome": "Gon", "raridade": "lendario", "descricao": "Garoto de determinação inabalável" },
+{ "nome": "Killua", "raridade": "lendario", "descricao": "Assassino da família Zoldyck" },
+{ "nome": "Hisoka", "raridade": "lendario", "descricao": "Mágico sedento por lutas fortes" },
+{ "nome": "Chrollo", "raridade": "lendario", "descricao": "Líder da Trupe Fantasma" },
+{ "nome": "Kurapika", "raridade": "epico", "descricao": "Último sobrevivente do clã Kurta" },
+{ "nome": "Neferpitou", "raridade": "epico", "descricao": "Guarda Real implacável" },
+{ "nome": "Feitan", "raridade": "epico", "descricao": "Torturador veloz da Trupe" },
+{ "nome": "Illumi", "raridade": "epico", "descricao": "Irmão mais velho controlador" },
+{ "nome": "Biscuit", "raridade": "raro", "descricao": "Mestra de Nen disfarçada" },
+{ "nome": "Kite", "raridade": "raro", "descricao": "Discípulo de Ging" },
+{ "nome": "Morel", "raridade": "raro", "descricao": "Estrategista com cachimbo gigante" },
+{ "nome": "Leorio", "raridade": "incomum", "descricao": "Futuro médico de coração grande" },
+{ "nome": "Komugi", "raridade": "incomum", "descricao": "Campeã invicta de Gungi" },
+{ "nome": "Tonpa", "raridade": "comum", "descricao": "O esmagador de novatos" }
+],
+"Date A Live": [
+{ "nome": "Kurumi", "raridade": "mitico", "descricao": "O Espírito do Pesadelo" },
+{ "nome": "Tohka", "raridade": "mitico", "descricao": "A Princesa da espada" },
+{ "nome": "Origami", "raridade": "lendario", "descricao": "Anjo vingador" },
+{ "nome": "Mukuro", "raridade": "lendario", "descricao": "Espírito que vaga pelo espaço" },
+{ "nome": "Kotori", "raridade": "lendario", "descricao": "Comandante da Fraxinus" },
+{ "nome": "Miku", "raridade": "epico", "descricao": "Ídolo com voz hipnótica" },
+{ "nome": "Nia", "raridade": "epico", "descricao": "Mangaká que sabe de tudo" },
+{ "nome": "Yoshino", "raridade": "raro", "descricao": "Tímida e acompanhada de Yoshinon" },
+{ "nome": "Natsumi", "raridade": "raro", "descricao": "Bruxa das transformações" },
+{ "nome": "Kaguya", "raridade": "raro", "descricao": "Gêmea do furacão" },
+{ "nome": "Yuzuru", "raridade": "raro", "descricao": "Gêmea analítica do vento" },
+{ "nome": "Shido", "raridade": "incomum", "descricao": "O único capaz de selar espíritos" },
+{ "nome": "Reine", "raridade": "incomum", "descricao": "Analista sempre com sono" },
+{ "nome": "Mana", "raridade": "incomum", "descricao": "Irmã habilidosa no combate" },
+{ "nome": "Tonomachi", "raridade": "comum", "descricao": "Colega de classe apaixonado por jogos" }
+]
+}
+},
+"filmes.json": {
+"categoria": "Filmes e Séries",
+"icone": "🎬",
+"temas": {
+"Marvel": [
+{ "nome": "Homem de Ferro", "raridade": "mitico", "descricao": "Gênio de armadura" },
+{ "nome": "Thor", "raridade": "lendario", "descricao": "Deus do trovão" },
+{ "nome": "Hulk", "raridade": "lendario", "descricao": "Força sem limite" },
+{ "nome": "Homem-Aranha", "raridade": "mitico", "descricao": "Amigo da vizinhança" },
+{ "nome": "Capitão América", "raridade": "lendario", "descricao": "Escudo e coragem" },
+{ "nome": "Thanos", "raridade": "mitico", "descricao": "O titã" },
+{ "nome": "Wanda", "raridade": "lendario", "descricao": "Magia do caos" },
+{ "nome": "Doutor Estranho", "raridade": "epico", "descricao": "Mago supremo" },
+{ "nome": "Viúva Negra", "raridade": "raro", "descricao": "Espiã de elite" },
+{ "nome": "Loki", "raridade": "epico", "descricao": "Deus da trapaça" },
+{ "nome": "Gavião Arqueiro", "raridade": "incomum", "descricao": "Mira certeira" },
+{ "nome": "Happy Hogan", "raridade": "comum", "descricao": "O fiel segurança" }
+],
+"DC": [
+{ "nome": "Superman", "raridade": "mitico", "descricao": "O Homem de Aço" },
+{ "nome": "Batman", "raridade": "mitico", "descricao": "Preparo para tudo" },
+{ "nome": "Mulher-Maravilha", "raridade": "lendario", "descricao": "Guerreira amazona" },
+{ "nome": "Flash", "raridade": "lendario", "descricao": "Velocidade extrema" },
+{ "nome": "Coringa", "raridade": "lendario", "descricao": "Caos com um sorriso" },
+{ "nome": "Aquaman", "raridade": "raro", "descricao": "Rei dos mares" },
+{ "nome": "Lanterna Verde", "raridade": "epico", "descricao": "Anel da vontade" },
+{ "nome": "Arlequina", "raridade": "epico", "descricao": "Imprevisível" },
+{ "nome": "Lex Luthor", "raridade": "raro", "descricao": "Bilionário rival" },
+{ "nome": "Ciborgue", "raridade": "raro", "descricao": "Metade máquina" },
+{ "nome": "Robin", "raridade": "incomum", "descricao": "O parceiro" },
+{ "nome": "Alfred", "raridade": "comum", "descricao": "Mordomo indispensável" }
+],
+"Harry Potter": [
+{ "nome": "Dumbledore", "raridade": "mitico", "descricao": "O grande diretor" },
+{ "nome": "Voldemort", "raridade": "mitico", "descricao": "O Lorde das Trevas" },
+{ "nome": "Harry", "raridade": "lendario", "descricao": "O menino que sobreviveu" },
+{ "nome": "Hermione", "raridade": "lendario", "descricao": "Sabe todos os feitiços" },
+{ "nome": "Snape", "raridade": "lendario", "descricao": "Lealdade oculta" },
+{ "nome": "Minerva", "raridade": "epico", "descricao": "Professora firme" },
+{ "nome": "Sirius", "raridade": "epico", "descricao": "Padrinho rebelde" },
+{ "nome": "Rony", "raridade": "raro", "descricao": "Amigo de todas as horas" },
+{ "nome": "Hagrid", "raridade": "raro", "descricao": "Guardião das criaturas" },
+{ "nome": "Luna", "raridade": "raro", "descricao": "Vê o que ninguém vê" },
+{ "nome": "Neville", "raridade": "incomum", "descricao": "Coragem que cresce" },
+{ "nome": "Filch", "raridade": "comum", "descricao": "O zelador" }
+],
+"Star Wars": [
+{ "nome": "Darth Vader", "raridade": "mitico", "descricao": "O lado sombrio" },
+{ "nome": "Yoda", "raridade": "mitico", "descricao": "Mestre Jedi" },
+{ "nome": "Luke", "raridade": "lendario", "descricao": "Nova esperança" },
+{ "nome": "Obi-Wan", "raridade": "lendario", "descricao": "Mentor paciente" },
+{ "nome": "Han Solo", "raridade": "epico", "descricao": "Contrabandista" },
+{ "nome": "Leia", "raridade": "epico", "descricao": "Líder rebelde" },
+{ "nome": "Palpatine", "raridade": "lendario", "descricao": "O Imperador" },
+{ "nome": "Mandaloriano", "raridade": "epico", "descricao": "Caçador de recompensas" },
+{ "nome": "Grogu", "raridade": "epico", "descricao": "Pequeno e poderoso" },
+{ "nome": "Chewbacca", "raridade": "raro", "descricao": "Copiloto leal" },
+{ "nome": "R2-D2", "raridade": "raro", "descricao": "Droide esperto" },
+{ "nome": "Stormtrooper", "raridade": "comum", "descricao": "Mira duvidosa" }
+],
+"Filmes de terror": [
+{ "nome": "Pennywise", "raridade": "mitico", "descricao": "O palhaço do bueiro" },
+{ "nome": "Freddy Krueger", "raridade": "lendario", "descricao": "Ataca nos sonhos" },
+{ "nome": "Jason", "raridade": "lendario", "descricao": "Máscara de hóquei" },
+{ "nome": "Michael Myers", "raridade": "lendario", "descricao": "Silencioso" },
+{ "nome": "Chucky", "raridade": "epico", "descricao": "Boneco assassino" },
+{ "nome": "Samara", "raridade": "epico", "descricao": "Sete dias" },
+{ "nome": "Annabelle", "raridade": "raro", "descricao": "Boneca amaldiçoada" },
+{ "nome": "Ghostface", "raridade": "epico", "descricao": "A voz no telefone" },
+{ "nome": "Pinhead", "raridade": "raro", "descricao": "Portas do sofrimento" },
+{ "nome": "Leatherface", "raridade": "raro", "descricao": "Motosserra" },
+{ "nome": "Gremlin", "raridade": "incomum", "descricao": "Não molhe" },
+{ "nome": "Figurante curioso", "raridade": "comum", "descricao": "Vai olhar o porão" }
+],
+"Séries famosas": [
+{ "nome": "Walter White", "raridade": "mitico", "descricao": "Professor que virou chefão" },
+{ "nome": "Wandinha", "raridade": "lendario", "descricao": "Sombria e afiada" },
+{ "nome": "Eleven", "raridade": "lendario", "descricao": "Poderes da mente" },
+{ "nome": "Professor", "raridade": "lendario", "descricao": "O cérebro do assalto" },
+{ "nome": "Jon Snow", "raridade": "epico", "descricao": "Guardião da muralha" },
+{ "nome": "Daenerys", "raridade": "lendario", "descricao": "Mãe dos dragões" },
+{ "nome": "Sherlock", "raridade": "epico", "descricao": "Dedução" },
+{ "nome": "Michael Scott", "raridade": "raro", "descricao": "Chefe sem filtro" },
+{ "nome": "Sheldon", "raridade": "raro", "descricao": "Gênio metódico" },
+{ "nome": "Chandler", "raridade": "raro", "descricao": "Rei do sarcasmo" },
+{ "nome": "Chaves", "raridade": "epico", "descricao": "Morador do barril" },
+{ "nome": "Seu Barriga", "raridade": "comum", "descricao": "Cobra o aluguel" }
+]
+}
+},
+"futebol.json": {
+"categoria": "Futebol",
+"icone": "⚽",
+"temas": {
+"Jogadores": [
+{ "nome": "Messi", "raridade": "mitico", "descricao": "Drible e visão de jogo" },
+{ "nome": "Cristiano Ronaldo", "raridade": "mitico", "descricao": "Máquina de gols" },
+{ "nome": "Mbappé", "raridade": "lendario", "descricao": "Velocidade explosiva" },
+{ "nome": "Haaland", "raridade": "lendario", "descricao": "Artilheiro implacável" },
+{ "nome": "Vinícius Júnior", "raridade": "lendario", "descricao": "Ponta imprevisível" },
+{ "nome": "Neymar", "raridade": "lendario", "descricao": "Magia brasileira" },
+{ "nome": "Bellingham", "raridade": "epico", "descricao": "Meia completo" },
+{ "nome": "Rodri", "raridade": "epico", "descricao": "Dono do meio-campo" },
+{ "nome": "Alisson", "raridade": "raro", "descricao": "Segurança no gol" },
+{ "nome": "Marquinhos", "raridade": "raro", "descricao": "Zagueiro líder" },
+{ "nome": "Endrick", "raridade": "incomum", "descricao": "Jovem atacante" },
+{ "nome": "Casemiro", "raridade": "incomum", "descricao": "Marcação forte" }
+],
+"Clubes": [
+{ "nome": "Real Madrid", "raridade": "mitico", "descricao": "Gigante de Madri" },
+{ "nome": "Barcelona", "raridade": "lendario", "descricao": "Tradição catalã" },
+{ "nome": "Flamengo", "raridade": "lendario", "descricao": "Maior torcida do Brasil" },
+{ "nome": "Manchester City", "raridade": "lendario", "descricao": "Potência inglesa" },
+{ "nome": "Liverpool", "raridade": "epico", "descricao": "Força de Anfield" },
+{ "nome": "Bayern de Munique", "raridade": "lendario", "descricao": "Gigante alemão" },
+{ "nome": "Palmeiras", "raridade": "epico", "descricao": "Alviverde paulista" },
+{ "nome": "Corinthians", "raridade": "epico", "descricao": "O time do povo" },
+{ "nome": "São Paulo", "raridade": "raro", "descricao": "Tricolor paulista" },
+{ "nome": "Santos", "raridade": "raro", "descricao": "Casa de grandes craques" },
+{ "nome": "Boca Juniors", "raridade": "raro", "descricao": "Caldeirão argentino" },
+{ "nome": "Íbis", "raridade": "comum", "descricao": "Famoso pela má fase" }
+],
+"Seleções": [
+{ "nome": "Brasil", "raridade": "mitico", "descricao": "A camisa amarela" },
+{ "nome": "Argentina", "raridade": "mitico", "descricao": "Albiceleste" },
+{ "nome": "França", "raridade": "lendario", "descricao": "Elenco profundo" },
+{ "nome": "Alemanha", "raridade": "epico", "descricao": "Disciplina tática" },
+{ "nome": "Espanha", "raridade": "lendario", "descricao": "Posse de bola" },
+{ "nome": "Inglaterra", "raridade": "epico", "descricao": "Os Três Leões" },
+{ "nome": "Portugal", "raridade": "epico", "descricao": "Geração talentosa" },
+{ "nome": "Itália", "raridade": "raro", "descricao": "Defesa tradicional" },
+{ "nome": "Holanda", "raridade": "raro", "descricao": "Laranja mecânica" },
+{ "nome": "Uruguai", "raridade": "raro", "descricao": "Raça celeste" },
+{ "nome": "Marrocos", "raridade": "incomum", "descricao": "Surpresa africana" },
+{ "nome": "Japão", "raridade": "incomum", "descricao": "Organização e velocidade" }
+],
+"Lendas do futebol": [
+{ "nome": "Pelé", "raridade": "mitico", "descricao": "O Rei" },
+{ "nome": "Maradona", "raridade": "mitico", "descricao": "Gênio argentino" },
+{ "nome": "Ronaldo Fenômeno", "raridade": "lendario", "descricao": "Arrancada e finalização" },
+{ "nome": "Ronaldinho", "raridade": "lendario", "descricao": "Alegria com a bola" },
+{ "nome": "Zidane", "raridade": "lendario", "descricao": "Elegância pura" },
+{ "nome": "Cruyff", "raridade": "lendario", "descricao": "Ideias que mudaram o jogo" },
+{ "nome": "Garrincha", "raridade": "lendario", "descricao": "O anjo das pernas tortas" },
+{ "nome": "Zico", "raridade": "epico", "descricao": "O Galinho" },
+{ "nome": "Romário", "raridade": "epico", "descricao": "Gênio da área" },
+{ "nome": "Kaká", "raridade": "raro", "descricao": "Arrancadas clássicas" },
+{ "nome": "Cafu", "raridade": "raro", "descricao": "Lateral incansável" },
+{ "nome": "Roberto Carlos", "raridade": "raro", "descricao": "Chute potente" }
+],
+"Jogadores históricos": [
+{ "nome": "Di Stéfano", "raridade": "lendario", "descricao": "Estrela dos anos 50" },
+{ "nome": "Puskás", "raridade": "lendario", "descricao": "Canhota lendária" },
+{ "nome": "Beckenbauer", "raridade": "lendario", "descricao": "O Kaiser" },
+{ "nome": "Yashin", "raridade": "lendario", "descricao": "O Aranha Negra" },
+{ "nome": "Eusébio", "raridade": "epico", "descricao": "Pantera de Moçambique e Portugal" },
+{ "nome": "Platini", "raridade": "epico", "descricao": "Maestro francês" },
+{ "nome": "Sócrates", "raridade": "epico", "descricao": "O Doutor" },
+{ "nome": "Rivellino", "raridade": "raro", "descricao": "Chute de esquerda" },
+{ "nome": "Bobby Charlton", "raridade": "raro", "descricao": "Ícone inglês" },
+{ "nome": "Jairzinho", "raridade": "raro", "descricao": "O Furacão" },
+{ "nome": "Leônidas", "raridade": "incomum", "descricao": "Diamante Negro" },
+{ "nome": "Friedenreich", "raridade": "comum", "descricao": "Pioneiro do futebol brasileiro" }
+]
+}
+},
+"games.json": {
+"categoria": "Games",
+"icone": "🎮",
+"temas": {
+"Roblox": [
+{ "nome": "Dominus", "raridade": "mitico", "descricao": "Capuz cobiçado" },
+{ "nome": "Korblox", "raridade": "lendario", "descricao": "Visual de elite" },
+{ "nome": "Headless", "raridade": "mitico", "descricao": "O famoso sem cabeça" },
+{ "nome": "Valkyrie", "raridade": "lendario", "descricao": "Elmo alado" },
+{ "nome": "Adopt Me", "raridade": "raro", "descricao": "Cuidar de pets" },
+{ "nome": "Brookhaven", "raridade": "raro", "descricao": "Vida na cidade" },
+{ "nome": "Blox Fruits", "raridade": "epico", "descricao": "Frutas e combates" },
+{ "nome": "Doors", "raridade": "epico", "descricao": "Terror atrás de portas" },
+{ "nome": "Tower of Hell", "raridade": "incomum", "descricao": "Torre de obstáculos" },
+{ "nome": "Arsenal", "raridade": "incomum", "descricao": "Tiroteio frenético" },
+{ "nome": "Natural Disaster", "raridade": "comum", "descricao": "Sobreviva aos desastres" },
+{ "nome": "Robux", "raridade": "raro", "descricao": "A moeda do jogo" }
+],
+"Minecraft": [
+{ "nome": "Ender Dragon", "raridade": "mitico", "descricao": "Chefe do End" },
+{ "nome": "Elytra", "raridade": "lendario", "descricao": "Asas para planar" },
+{ "nome": "Netherite", "raridade": "lendario", "descricao": "Material resistente" },
+{ "nome": "Warden", "raridade": "lendario", "descricao": "Guardião das profundezas" },
+{ "nome": "Wither", "raridade": "lendario", "descricao": "Chefe de três cabeças" },
+{ "nome": "Picareta de diamante", "raridade": "epico", "descricao": "Ferramenta clássica" },
+{ "nome": "Totem da imortalidade", "raridade": "epico", "descricao": "Segunda chance" },
+{ "nome": "Maçã dourada encantada", "raridade": "epico", "descricao": "Cura poderosa" },
+{ "nome": "Creeper", "raridade": "raro", "descricao": "Chega em silêncio" },
+{ "nome": "Enderman", "raridade": "raro", "descricao": "Não olhe nos olhos" },
+{ "nome": "Aldeão", "raridade": "incomum", "descricao": "Negociante" },
+{ "nome": "Bloco de terra", "raridade": "comum", "descricao": "O básico de todos" }
+],
+"GTA": [
+{ "nome": "Franklin", "raridade": "epico", "descricao": "Motorista habilidoso" },
+{ "nome": "Michael", "raridade": "epico", "descricao": "Assaltante aposentado" },
+{ "nome": "Trevor", "raridade": "lendario", "descricao": "Totalmente imprevisível" },
+{ "nome": "CJ", "raridade": "mitico", "descricao": "De volta a Grove Street" },
+{ "nome": "Tommy Vercetti", "raridade": "lendario", "descricao": "Chefe de Vice City" },
+{ "nome": "Niko Bellic", "raridade": "epico", "descricao": "Recomeço em Liberty City" },
+{ "nome": "Lamar", "raridade": "raro", "descricao": "Amigo falador" },
+{ "nome": "Jetpack", "raridade": "epico", "descricao": "Voar pela cidade" },
+{ "nome": "Oppressor", "raridade": "lendario", "descricao": "Moto voadora" },
+{ "nome": "Tanque Rhino", "raridade": "epico", "descricao": "Passa por cima" },
+{ "nome": "Lester", "raridade": "incomum", "descricao": "Cérebro dos golpes" },
+{ "nome": "Táxi", "raridade": "comum", "descricao": "Corrida comum" }
+],
+"Free Fire": [
+{ "nome": "Alok", "raridade": "lendario", "descricao": "Aura de cura" },
+{ "nome": "Chrono", "raridade": "lendario", "descricao": "Campo de força" },
+{ "nome": "Kelly", "raridade": "incomum", "descricao": "Corrida veloz" },
+{ "nome": "Hayato", "raridade": "raro", "descricao": "Espírito samurai" },
+{ "nome": "Moco", "raridade": "raro", "descricao": "Marca inimigos" },
+{ "nome": "K", "raridade": "epico", "descricao": "Controle de energia" },
+{ "nome": "Skyler", "raridade": "epico", "descricao": "Quebra barreiras" },
+{ "nome": "AWM", "raridade": "mitico", "descricao": "Sniper devastadora" },
+{ "nome": "M1887", "raridade": "lendario", "descricao": "Escopeta temida" },
+{ "nome": "Gel de parede", "raridade": "raro", "descricao": "Cobertura instantânea" },
+{ "nome": "Kit médico", "raridade": "comum", "descricao": "Cura básica" },
+{ "nome": "Frigideira", "raridade": "incomum", "descricao": "Defesa improvável" }
+],
+"Fortnite": [
+{ "nome": "Peely", "raridade": "epico", "descricao": "A banana famosa" },
+{ "nome": "Jonesy", "raridade": "incomum", "descricao": "O recruta clássico" },
+{ "nome": "Midas", "raridade": "mitico", "descricao": "Tudo vira ouro" },
+{ "nome": "Renegade Raider", "raridade": "mitico", "descricao": "Skin antiga e rara" },
+{ "nome": "Black Knight", "raridade": "lendario", "descricao": "Cavaleiro sombrio" },
+{ "nome": "Drift", "raridade": "raro", "descricao": "Máscara de raposa" },
+{ "nome": "Fishstick", "raridade": "raro", "descricao": "Peixe simpático" },
+{ "nome": "Meowscles", "raridade": "epico", "descricao": "Gato musculoso" },
+{ "nome": "Ônibus de batalha", "raridade": "raro", "descricao": "Entrada da partida" },
+{ "nome": "SCAR dourada", "raridade": "lendario", "descricao": "Rifle lendário" },
+{ "nome": "Picareta padrão", "raridade": "comum", "descricao": "Ferramenta inicial" },
+{ "nome": "Arbusto", "raridade": "incomum", "descricao": "Camuflagem" }
+],
+"Jogos variados": [
+{ "nome": "Mario", "raridade": "mitico", "descricao": "O encanador" },
+{ "nome": "Sonic", "raridade": "lendario", "descricao": "O ouriço veloz" },
+{ "nome": "Link", "raridade": "lendario", "descricao": "Herói de Hyrule" },
+{ "nome": "Kratos", "raridade": "lendario", "descricao": "Deus da guerra" },
+{ "nome": "Pikachu", "raridade": "mitico", "descricao": "Choque do trovão" },
+{ "nome": "Lara Croft", "raridade": "epico", "descricao": "Exploradora" },
+{ "nome": "Master Chief", "raridade": "epico", "descricao": "Supersoldado" },
+{ "nome": "Geralt", "raridade": "epico", "descricao": "Caçador de monstros" },
+{ "nome": "Pac-Man", "raridade": "raro", "descricao": "Comilão clássico" },
+{ "nome": "Steve", "raridade": "raro", "descricao": "Construtor" },
+{ "nome": "Tetris", "raridade": "incomum", "descricao": "Encaixe perfeito" },
+{ "nome": "Cobrinha", "raridade": "comum", "descricao": "Clássico do celular antigo" }
+]
+}
+},
+"outras.json": {
+"categoria": "Outras",
+"icone": "✨",
+"temas": {
+"Carros": [
+{ "nome": "Bugatti Chiron", "raridade": "mitico", "descricao": "Hiperesportivo" },
+{ "nome": "Koenigsegg Jesko", "raridade": "mitico", "descricao": "Engenharia sueca extrema" },
+{ "nome": "Ferrari F40", "raridade": "mitico", "descricao": "Lenda italiana" },
+{ "nome": "McLaren P1", "raridade": "mitico", "descricao": "Híbrido de pista brutal" },
+{ "nome": "Lamborghini Aventador", "raridade": "lendario", "descricao": "Portas tesoura" },
+{ "nome": "Porsche 911", "raridade": "lendario", "descricao": "Clássico alemão" },
+{ "nome": "Nissan GT-R", "raridade": "epico", "descricao": "Godzilla" },
+{ "nome": "Honda NSX", "raridade": "lendario", "descricao": "Acertado por Ayrton Senna" },
+{ "nome": "Mazda RX-7", "raridade": "epico", "descricao": "Motor rotativo lendário" },
+{ "nome": "BMW M3 GTR", "raridade": "epico", "descricao": "Lenda das ruas e pistas" },
+{ "nome": "Dodge Charger R/T", "raridade": "epico", "descricao": "Muscle car clássico" },
+{ "nome": "Chevrolet Camaro", "raridade": "epico", "descricao": "Esportivo americano" },
+{ "nome": "Mustang", "raridade": "epico
